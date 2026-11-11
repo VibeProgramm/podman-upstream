@@ -140,10 +140,6 @@ errmsg "no such file or directory" \
        "Error: no context directory and no Containerfile specified" \
        "bud without any arguments should fail when no Dockerfile exists"
 
-errmsg "is not a file" \
-       "Error: no Containerfile or Dockerfile specified or found in context directory" \
-       "bud with specified context should fail if Dockerfile in context directory is actually a file"
-
 errmsg "no such file or directory" \
        "context must be a directory" \
        "bud with specified context should fail if context directory does not exist"
@@ -162,8 +158,14 @@ errmsg "credential file is not accessible: faccessat /tmp/nonexistent: no such f
        "bud with Containerfile should fail with nonexistent authfile"
 
 errmsg "cannot find Containerfile or Dockerfile" \
-       "no such file or directory" \
-       "bud-github-context-from-commit"
+       "no context directory and no Containerfile specified" \
+       "bud without any arguments should fail when no Dockerfile exists"
+
+# TODO: Remove this for Buildah > 1.45
+errmsg "invalid argument .* invalid syntax" \
+       "invalid argument .* must be a non-negative integer" \
+       "bud with --cpu-shares flag, no argument" \
+       "bud with --cpu-shares short flag (-c), no argument"
 
 ###############################################################################
 # BEGIN tests that don't make sense under podman due to fundamental differences

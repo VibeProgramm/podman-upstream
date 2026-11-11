@@ -13,7 +13,7 @@ OCI artifacts are a common way to distribute files that are associated with OCI 
 containers. Podman is capable of managing (pulling, inspecting, pushing) these artifacts
 from its local "artifact store".
 
-## SUBCOMMANDS
+## COMMANDS
 
 | Command | Man Page                                                   | Description                                                  |
 |---------|------------------------------------------------------------|--------------------------------------------------------------|
@@ -28,6 +28,3 @@ from its local "artifact store".
 
 ## SEE ALSO
 **[podman(1)](podman.1.md)**
-
-## HISTORY
-Sept 2024, Originally compiled by Brent Baude <bbaude@redhat.com>

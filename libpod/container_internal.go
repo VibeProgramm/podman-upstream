@@ -59,8 +59,6 @@ import (
 )
 
 const (
-	// name of the directory holding the artifacts
-	artifactsDir      = "artifacts"
 	execDirPermission = 0o755
 	preCheckpointDir  = "pre-checkpoint"
 )
@@ -555,11 +553,6 @@ func (c *Container) setupStorage(ctx context.Context) error {
 		}
 	}
 
-	artifacts := filepath.Join(c.config.StaticDir, artifactsDir)
-	if err := os.MkdirAll(artifacts, 0o755); err != nil {
-		return fmt.Errorf("creating artifacts directory: %w", err)
-	}
-
 	return nil
 }
 
@@ -587,11 +580,6 @@ func (c *Container) processLabel(processLabel string) (string, error) {
 func (c *Container) teardownStorage() error {
 	if c.ensureState(define.ContainerStateRunning, define.ContainerStatePaused) {
 		return fmt.Errorf("cannot remove storage for container %s as it is running or paused: %w", c.ID(), define.ErrCtrStateInvalid)
-	}
-
-	artifacts := filepath.Join(c.config.StaticDir, artifactsDir)
-	if err := os.RemoveAll(artifacts); err != nil {
-		return fmt.Errorf("removing container %s artifacts %q: %w", c.ID(), artifacts, err)
 	}
 
 	if err := c.cleanupStorage(); err != nil {
@@ -801,11 +789,6 @@ func (c *Container) export(out io.Writer) error {
 
 	_, err = io.Copy(out, input)
 	return err
-}
-
-// Get path of artifact with a given name for this container
-func (c *Container) getArtifactPath(name string) string {
-	return filepath.Join(c.config.StaticDir, artifactsDir, name)
 }
 
 // save container state to the database
@@ -1260,7 +1243,14 @@ func (c *Container) initAndStart(ctx context.Context) (retErr error) {
 // Please note that this DOES take the container lock.
 // Intended to be used in pod-related functions.
 // The returned PID has the same meaning as for Start.
-func (c *Container) startNoPodLock(ctx context.Context, recursive bool) (_ int, finalErr error) {
+func (c *Container) startNoPodLock(ctx context.Context, recursive bool) (int, error) {
+	return c.startNoPodLockWithCallback(ctx, recursive, nil)
+}
+
+// startNoPodLockWithCallback is startNoPodLock with an optional callback that
+// runs after the container started and before the health wait (only with
+// sdnotify=healthy). Start uses it to release the pod lock.
+func (c *Container) startNoPodLockWithCallback(ctx context.Context, recursive bool, beforeHealthWait func()) (_ int, finalErr error) {
 	if !c.batched {
 		c.lock.Lock()
 		defer c.lock.Unlock()
@@ -1293,6 +1283,9 @@ func (c *Container) startNoPodLock(ctx context.Context, recursive bool) (_ int, 
 	}
 	// waitForHealthy can release the lock, so read the PID before calling it.
 	pid := c.state.PID
+	if beforeHealthWait != nil && c.config.SdNotifyMode == define.SdNotifyModeHealthy {
+		beforeHealthWait()
+	}
 	if err := c.waitForHealthy(ctx); err != nil {
 		return 0, err
 	}
@@ -2409,7 +2402,7 @@ func (c *Container) postDeleteHooks(ctx context.Context) error {
 			for i, hook := range extensionHooks {
 				logrus.Debugf("container %s: invoke poststop hook %d, path %s", c.ID(), i, hook.Path)
 				var stderr, stdout bytes.Buffer
-				hookErr, err := exec.RunWithOptions(
+				err := exec.RunWithOptions(
 					ctx,
 					exec.RunOptions{
 						Hook:            &hook,
@@ -2422,9 +2415,6 @@ func (c *Container) postDeleteHooks(ctx context.Context) error {
 				)
 				if err != nil {
 					logrus.Warnf("Container %s: poststop hook %d: %v", c.ID(), i, err)
-					if !errors.Is(hookErr, err) {
-						logrus.Debugf("container %s: poststop hook %d (hook error): %v", c.ID(), i, hookErr)
-					}
 					stdoutString := stdout.String()
 					if stdoutString != "" {
 						logrus.Debugf("container %s: poststop hook %d: stdout:\n%s", c.ID(), i, stdoutString)
@@ -2546,7 +2536,7 @@ func (c *Container) setupOCIHooks(ctx context.Context, config *spec.Spec) (map[s
 		}
 	}
 
-	hookErr, err := exec.RuntimeConfigFilterWithOptions(
+	err := exec.RuntimeConfigFilterWithOptions(
 		ctx,
 		exec.RuntimeConfigFilterOptions{
 			Hooks:           allHooks["precreate"],
@@ -2556,10 +2546,6 @@ func (c *Container) setupOCIHooks(ctx context.Context, config *spec.Spec) (map[s
 		},
 	)
 	if err != nil {
-		logrus.Warnf("Container %s: precreate hook: %v", c.ID(), err)
-		if hookErr != nil && !errors.Is(hookErr, err) {
-			logrus.Debugf("container %s: precreate hook (hook error): %v", c.ID(), hookErr)
-		}
 		return nil, err
 	}
 

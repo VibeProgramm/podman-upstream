@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -100,6 +99,10 @@ func (c *Container) Start(ctx context.Context, recursive bool) (int, error) {
 	// This prevents running `podman start` at the same time a
 	// `podman pod stop` is running, which could lead to weird races.
 	// Pod locks come before container locks, so do this first.
+	//
+	// releasePodLock unlocks only once, so it can be called early (before the
+	// health wait) and again from the defer.
+	releasePodLock := func() {}
 	if c.config.Pod != "" {
 		// If we get an error, the pod was probably removed.
 		// So we get an expected ErrCtrRemoved instead of ErrPodRemoved,
@@ -107,11 +110,18 @@ func (c *Container) Start(ctx context.Context, recursive bool) (int, error) {
 		pod, _ := c.runtime.state.Pod(c.config.Pod)
 		if pod != nil {
 			pod.lock.Lock()
-			defer pod.lock.Unlock()
+			locked := true
+			releasePodLock = func() {
+				if locked {
+					locked = false
+					pod.lock.Unlock()
+				}
+			}
+			defer releasePodLock()
 		}
 	}
 
-	return c.startNoPodLock(ctx, recursive)
+	return c.startNoPodLockWithCallback(ctx, recursive, releasePodLock)
 }
 
 // Update updates the given container.
@@ -582,33 +592,6 @@ func (c *Container) Export(out io.Writer) error {
 
 	defer c.newContainerEvent(events.Export)
 	return c.export(out)
-}
-
-// AddArtifact creates and writes to an artifact file for the container
-func (c *Container) AddArtifact(name string, data []byte) error {
-	if !c.valid {
-		return define.ErrCtrRemoved
-	}
-
-	return os.WriteFile(c.getArtifactPath(name), data, 0o740)
-}
-
-// GetArtifact reads the specified artifact file from the container
-func (c *Container) GetArtifact(name string) ([]byte, error) {
-	if !c.valid {
-		return nil, define.ErrCtrRemoved
-	}
-
-	return os.ReadFile(c.getArtifactPath(name))
-}
-
-// RemoveArtifact deletes the specified artifacts file
-func (c *Container) RemoveArtifact(name string) error {
-	if !c.valid {
-		return define.ErrCtrRemoved
-	}
-
-	return os.Remove(c.getArtifactPath(name))
 }
 
 // Wait blocks until the container exits and returns its exit code.
