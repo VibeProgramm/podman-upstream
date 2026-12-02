@@ -1017,6 +1017,16 @@ EOF
     run_podman image rm --ignore $image_for_test
 }
 
+@test "podman build --pull with invalid policy should fail" {
+    echo FROM scratch > $PODMAN_TMPDIR/Dockerfile
+
+    run_podman 125 build --pull=invalid $PODMAN_TMPDIR
+    is "$output" "Error: unrecognized pull policy \"invalid\"" "expected invalid pull policy error"
+
+    # Empty string should not fail and should default to missing
+    run_podman build --pull="" $PODMAN_TMPDIR
+}
+
 @test "podman build --logfile test" {
     tmpdir=$PODMAN_TMPDIR/build-test
     mkdir -p $tmpdir
@@ -1238,6 +1248,21 @@ EOF
     imgname="b-$(safename)"
     run_podman 125 build -t $imgname --squash-all --squash $PODMAN_TMPDIR
     is "$output" "Error: cannot specify --squash-all with --squash" "--squash and --sqaush-all should conflict"
+}
+
+@test "podman build --logsplit without --logfile should fail" {
+    echo FROM scratch > $PODMAN_TMPDIR/Dockerfile
+
+    run_podman 125 build --logsplit $PODMAN_TMPDIR
+    is "$output" "Error: cannot use --logsplit without --logfile" "--logsplit requires --logfile"
+}
+
+@test "podman build --manifest and --tag same name should fail" {
+    echo FROM scratch > $PODMAN_TMPDIR/Dockerfile
+
+    imgname="b-$(safename)"
+    run_podman 125 build --manifest $imgname --tag $imgname $PODMAN_TMPDIR
+    is "$output" "Error: the same name must not be specified for both '--tag' and '--manifest'" "expected conflict error"
 }
 
 @test "podman build --volumes-from conflict" {

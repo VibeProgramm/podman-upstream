@@ -24,6 +24,7 @@ import (
 	"go.podman.io/common/libnetwork/types"
 	"go.podman.io/common/pkg/cgroups"
 	"go.podman.io/common/pkg/config"
+	"go.podman.io/podman/v6/internal/protectedroot"
 	"go.podman.io/podman/v6/libpod/define"
 	"go.podman.io/podman/v6/libpod/shutdown"
 	"go.podman.io/podman/v6/pkg/rootless"
@@ -64,7 +65,7 @@ func (c *Container) prepare(ctx context.Context) error {
 		netNS                           string
 		networkStatus                   map[string]types.StatusBlock
 		createNetNSErr, mountStorageErr error
-		mountPoint                      string
+		mountPoint                      protectedroot.PathRoot
 		tmpStateLock                    sync.Mutex
 	)
 
@@ -118,7 +119,7 @@ func (c *Container) prepare(ctx context.Context) error {
 
 		// Finish up mountStorage
 		c.state.Mounted = true
-		c.state.Mountpoint = mountPoint
+		c.state.Mountpoint = &mountPoint
 
 		logrus.Debugf("Created root filesystem for container %s at %s", c.ID(), c.state.Mountpoint)
 	}()
@@ -740,9 +741,57 @@ var hasCapSysResource = sync.OnceValues(func() (bool, error) {
 	return currentCaps.Get(capability.EFFECTIVE, capability.CAP_SYS_RESOURCE), nil
 })
 
+// triggerAutofsMount performs a Statx without AT_NO_AUTOMOUNT so the kernel
+// mounts an autofs share at path (if one exists) before we bind-mount it into
+// the container. Plain stat(2)/fstatat(2)/os.Stat imply AT_NO_AUTOMOUNT and will
+// not trigger the mount; we only need that side effect. Errors are logged but
+// not returned so a failed trigger does not block container setup; later mount
+// steps still report real failures.
+func triggerAutofsMount(path string) {
+	if path == "" {
+		return
+	}
+	logrus.Debugf("Triggering autofs mount (if any) on volume source %q", path)
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_TYPE, &st); err != nil {
+		logrus.Debugf("Statx on volume source %q (autofs trigger): %v", path, err)
+	}
+}
+
+// triggerAutofsMountInRoot wakes an automount at root/subpath.
+// It opens the parent under root with pathrs.OpenInRoot, then
+// Statx's the final component from that dirfd without AT_NO_AUTOMOUNT (so the
+// kernel may mount) and with AT_SYMLINK_NOFOLLOW (so a raced symlink cannot
+// escape the volume).
+func triggerAutofsMountInRoot(root, subpath string) {
+	if root == "" || subpath == "" {
+		return
+	}
+	// Clean as a rooted path so ".." cannot leave a leading "../" in the result.
+	subpath = path.Clean("/" + subpath)[1:]
+	dir, base := path.Dir(subpath), path.Base(subpath)
+	if base == "." || base == "/" || base == ".." || base == "" {
+		return
+	}
+
+	parent, err := pathrs.OpenInRoot(root, dir)
+	if err != nil {
+		logrus.Debugf("Open parent %q under %q (autofs trigger): %v", dir, root, err)
+		return
+	}
+	defer parent.Close()
+
+	logrus.Debugf("Triggering autofs mount (if any) on %q under %q", base, root)
+	var st unix.Statx_t
+	if err := unix.Statx(int(parent.Fd()), base, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_TYPE, &st); err != nil {
+		logrus.Debugf("Statx %q under %q (autofs trigger): %v", base, root, err)
+	}
+}
+
 // containerPathIsFile returns true if the given containerPath is a file
-func containerPathIsFile(unsafeRoot string, containerPath string) (bool, error) {
-	f, err := pathrs.OpenInRoot(unsafeRoot, containerPath)
+func containerPathIsFile(root protectedroot.PathRoot, containerPath string) (bool, error) {
+	rootPath := root.PathWithoutProtection() // TODO replace once `PathRoot` provides `OpenInRoot`
+	f, err := pathrs.OpenInRoot(rootPath, containerPath)
 	if err != nil {
 		return false, err
 	}
@@ -753,4 +802,52 @@ func containerPathIsFile(unsafeRoot string, containerPath string) (bool, error) 
 		return true, nil
 	}
 	return false, err
+}
+
+// createSecretMountPoint creates the mount point of a secret in the directory
+// mounted on /run/secrets, as the OCI runtime cannot create it when that
+// directory is read-only.  The source directory can be controlled by the
+// container, so every component is resolved without following symlinks out
+// of it.
+func (c *Container) createSecretMountPoint(srcDir, name string) error {
+	if srcDir == "" {
+		return nil
+	}
+	dir, err := os.OpenFile(srcDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	for comp := range strings.SplitSeq(filepath.Dir(name), string(os.PathSeparator)) {
+		if comp == "." {
+			continue
+		}
+		next, err := pathrs.MkdirAllHandle(dir, comp, 0o755)
+		_ = dir.Close()
+		if err != nil {
+			return err
+		}
+		dir = next
+		if err := chmodHandle(dir, 0o755); err != nil {
+			_ = dir.Close()
+			return err
+		}
+	}
+	defer dir.Close()
+
+	fd, err := unix.Openat(int(dir.Fd()), filepath.Base(name), unix.O_CREAT|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
+}
+
+// chmodHandle sets the mode of the directory referenced by an O_PATH handle,
+// ignoring the umask.
+func chmodHandle(handle *os.File, mode os.FileMode) error {
+	f, err := pathrs.Reopen(handle, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Chmod(mode)
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -114,39 +115,86 @@ func RemoveSecret(w http.ResponseWriter, r *http.Request) {
 	utils.WriteResponse(w, http.StatusNoContent, nil)
 }
 
-func CreateSecret(w http.ResponseWriter, r *http.Request) {
-	runtime := r.Context().Value(api.RuntimeKey).(*libpod.Runtime)
-	opts := entities.SecretCreateOptions{}
+// secretCreateParams is the validated result of a compat secret-create request body.
+type secretCreateParams struct {
+	Name string
+	Data []byte
+	Opts entities.SecretCreateOptions
+}
+
+// maxSecretCreateBody limits the body of a compat secret-create request to
+// 4 MiB, like Docker: dockerd reads the body without a limit, but the swarm
+// manager rejects a create request larger than 4 MiB (swarmkit gRPC message limit: GRPCMaxMsgSize).
+const maxSecretCreateBody = 4 << 20
+
+var errSecretCreateBodyTooBig = fmt.Errorf("request body is larger than %d bytes", maxSecretCreateBody)
+
+// parseSecretCreateRequest reads and validates the body of a compat secret-create request.
+// The returned error is a client error (bad request).
+func parseSecretCreateRequest(r *http.Request) (*secretCreateParams, error) {
 	createParams := struct {
 		*entities.SecretCreateRequest
 		Labels map[string]string `schema:"labels"`
 	}{}
 
-	if err := utils.ReadJSONFromBody(r, &createParams); err != nil {
+	if r.ContentLength > maxSecretCreateBody {
+		return nil, errSecretCreateBodyTooBig
+	}
+	body := io.LimitReader(r.Body, maxSecretCreateBody+1)
+	if r.Body != nil {
+		r.Body = io.NopCloser(body)
+	}
+	err := utils.ReadJSONFromBody(r, &createParams)
+	if body.(*io.LimitedReader).N == 0 {
+		return nil, errSecretCreateBodyTooBig
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if createParams.SecretCreateRequest == nil {
+		return nil, errors.New("missing secret name and data")
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(createParams.Data)
+	if err != nil {
+		return nil, fmt.Errorf("secret data must be base64 encoded: %w", err)
+	}
+
+	return &secretCreateParams{
+		Name: createParams.Name,
+		Data: decoded,
+		Opts: entities.SecretCreateOptions{
+			Driver: createParams.Driver.Name,
+			Labels: createParams.Labels,
+		},
+	}, nil
+}
+
+func CreateSecret(w http.ResponseWriter, r *http.Request) {
+	runtime := r.Context().Value(api.RuntimeKey).(*libpod.Runtime)
+
+	createParams, err := parseSecretCreateRequest(r)
+	if err != nil {
 		utils.Error(w, http.StatusBadRequest, err)
 		return
 	}
-	if createParams.SecretCreateRequest == nil {
-		utils.Error(w, http.StatusBadRequest, errors.New("missing secret name and data"))
-		return
-	}
-
-	decoded, _ := base64.StdEncoding.DecodeString(createParams.Data)
-	reader := bytes.NewReader(decoded)
-	opts.Driver = createParams.Driver.Name
-	opts.Labels = createParams.Labels
 
 	ic := abi.ContainerEngine{Libpod: runtime}
-	report, err := ic.SecretCreate(r.Context(), createParams.Name, reader, opts)
+	report, err := ic.SecretCreate(r.Context(), createParams.Name, bytes.NewReader(createParams.Data), createParams.Opts)
 	if err != nil {
-		if strings.Contains(err.Error(), "secret name in use") {
+		switch {
+		case strings.Contains(err.Error(), "secret name in use"):
 			utils.Error(w, http.StatusConflict, err)
-			return
+		case strings.Contains(err.Error(), "secret data must be larger than 0"):
+			utils.Error(w, http.StatusBadRequest, err)
+		default:
+			utils.InternalServerError(w, err)
 		}
-		utils.InternalServerError(w, err)
+
 		return
 	}
-	utils.WriteResponse(w, http.StatusOK, report)
+	utils.WriteResponse(w, http.StatusCreated, report)
 }
 
 func UpdateSecret(w http.ResponseWriter, _ *http.Request) {

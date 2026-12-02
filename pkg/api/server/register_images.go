@@ -418,18 +418,28 @@ func (s *APIServer) registerImagesHandlers(r *mux.Router) error {
 	// tags:
 	//  - images (compat)
 	// summary: Inspect an image
-	// description: Return low-level information about an image.
+	// description: |
+	//   Return low-level information about an image. API v1.52 and newer and
+	//   unversioned requests omit Parent, DockerVersion, and Author when empty.
 	// parameters:
 	//  - in: path
 	//    name: name
 	//    type: string
 	//    required: true
 	//    description: the name or ID of the container
+	//  - in: query
+	//    name: platform
+	//    type: string
+	//    description: |
+	//      JSON-encoded OCI platform object to select a specific platform from a manifest list.
+	//      For example, {"os":"linux","architecture":"amd64"}. Added in API v1.49.
 	// produces:
 	// - application/json
 	// responses:
 	//   200:
 	//     $ref: "#/responses/imageInspect"
+	//   400:
+	//     $ref: "#/responses/badParamError"
 	//   404:
 	//     $ref: "#/responses/imageNotFound"
 	//   500:

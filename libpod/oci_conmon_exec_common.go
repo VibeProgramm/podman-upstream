@@ -24,6 +24,7 @@ import (
 	"go.podman.io/podman/v6/pkg/errorhandling"
 	"go.podman.io/podman/v6/pkg/lookup"
 	"go.podman.io/podman/v6/pkg/pidhandle"
+	"go.podman.io/storage/pkg/unshare"
 	"golang.org/x/sys/unix"
 )
 
@@ -677,6 +678,16 @@ func (c *Container) prepareProcessExec(options *ExecOptions, env []string, sessi
 	pspec.SelinuxLabel = c.config.ProcessLabel
 	pspec.Args = options.Cmd
 
+	// A rootless runtime cannot lower oom_score_adj below the value it
+	// inherited, so clamp it as generateSpec does for the container start.
+	if unshare.IsRootless() && pspec.OOMScoreAdj != nil {
+		oomScoreAdj, err := maybeClampOOMScoreAdj(*pspec.OOMScoreAdj)
+		if err != nil {
+			return nil, err
+		}
+		pspec.OOMScoreAdj = &oomScoreAdj
+	}
+
 	// We need to default this to false else it will inherit terminal as true
 	// from the container.
 	pspec.Terminal = false
@@ -722,7 +733,7 @@ func (c *Container) prepareProcessExec(options *ExecOptions, env []string, sessi
 	}
 
 	overrides := c.getUserOverrides()
-	execUser, err := lookup.GetUserGroupInfo(c.state.Mountpoint, user, overrides)
+	execUser, err := lookup.GetUserGroupInfo(*c.state.Mountpoint, user, overrides)
 	if err != nil {
 		return nil, err
 	}
@@ -736,7 +747,7 @@ func (c *Container) prepareProcessExec(options *ExecOptions, env []string, sessi
 
 	// Always add the groups added through --group-add, no matter the exec UID:GID.
 	if len(c.config.Groups) > 0 {
-		additionalSgids, err := lookup.GetContainerGroups(c.config.Groups, c.state.Mountpoint, overrides)
+		additionalSgids, err := lookup.GetContainerGroups(c.config.Groups, *c.state.Mountpoint, overrides)
 		if err != nil {
 			return nil, fmt.Errorf("looking up supplemental groups for container %s exec session %s: %w", c.ID(), sessionID, err)
 		}

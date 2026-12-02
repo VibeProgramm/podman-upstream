@@ -223,8 +223,6 @@ func newRuntimeFromConfig(ctx context.Context, conf *config.Config, options ...R
 		return nil, fmt.Errorf("starting shutdown signal handler: %w", err)
 	}
 
-	runtime.config.CheckCgroupsAndAdjustConfig()
-
 	return runtime, nil
 }
 
@@ -1091,6 +1089,16 @@ func (r *Runtime) GraphRoot() string {
 		return ""
 	}
 	return r.store.GraphRoot()
+}
+
+// GraphDriver retrieves the name of the c/storage graph driver in use by
+// Libpod.  Unlike StorageConfig().GraphDriverName, this is the driver that was
+// actually selected, even when none is set in storage.conf.
+func (r *Runtime) GraphDriver() string {
+	if r.store == nil {
+		return ""
+	}
+	return r.store.GraphDriverName()
 }
 
 // GetPodName retrieves the pod name associated with a given full ID.

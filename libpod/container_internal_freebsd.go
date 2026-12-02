@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,6 +18,8 @@ import (
 	"github.com/opencontainers/runtime-tools/generate"
 	"github.com/sirupsen/logrus"
 	"go.podman.io/common/libnetwork/types"
+	"go.podman.io/common/pkg/umask"
+	"go.podman.io/podman/v6/internal/protectedroot"
 	"go.podman.io/podman/v6/pkg/rootless"
 	"golang.org/x/sys/unix"
 )
@@ -39,7 +42,7 @@ func (c *Container) prepare(ctx context.Context) error {
 		ctrNS                           string
 		networkStatus                   map[string]types.StatusBlock
 		createNetNSErr, mountStorageErr error
-		mountPoint                      string
+		mountPoint                      protectedroot.PathRoot
 		tmpStateLock                    sync.Mutex
 	)
 
@@ -81,7 +84,7 @@ func (c *Container) prepare(ctx context.Context) error {
 
 		// Finish up mountStorage
 		c.state.Mounted = true
-		c.state.Mountpoint = mountPoint
+		c.state.Mountpoint = &mountPoint
 
 		logrus.Debugf("Created root filesystem for container %s at %s", c.ID(), c.state.Mountpoint)
 	}()
@@ -413,12 +416,21 @@ func hasCapSysResource() (bool, error) {
 	return true, nil
 }
 
+// triggerAutofsMount is a no-op on FreeBSD (no autofs / Statx equivalent needed).
+func triggerAutofsMount(_ string) {}
+
+// triggerAutofsMountInRoot is a no-op on FreeBSD.
+func triggerAutofsMountInRoot(_, _ string) {}
+
 // containerPathIsFile returns true if the given containerPath is a file
-func containerPathIsFile(unsafeRoot string, containerPath string) (bool, error) {
-	// Note freebsd does not have support for OpenInRoot() so us the less safe way
-	// with the old SecureJoin(), but given this is only called before the container
-	// is started it is not subject to race conditions with the container process.
-	path, err := securejoin.SecureJoin(unsafeRoot, containerPath)
+func containerPathIsFile(root protectedroot.PathRoot, containerPath string) (bool, error) {
+	// Note: FreeBSD has no TOCTOU-safe root-confined resolution available
+	// (unlike Linux's openat2 RESOLVE_IN_ROOT-based approach), so this uses
+	// root.Join() instead, which only protects against static path traversal.
+	// That is acceptable here because this is only called before the
+	// container is started, so it is not subject to race conditions with the
+	// container process.
+	path, err := root.Join(containerPath)
 	if err != nil {
 		return false, err
 	}
@@ -428,4 +440,25 @@ func containerPathIsFile(unsafeRoot string, containerPath string) (bool, error) 
 		return true, nil
 	}
 	return false, err
+}
+
+// createSecretMountPoint creates the mount point of a secret in the directory
+// mounted on /run/secrets, as the OCI runtime cannot create it when that
+// directory is read-only.
+func (c *Container) createSecretMountPoint(srcDir, name string) error {
+	if srcDir == "" {
+		return nil
+	}
+	path, err := securejoin.SecureJoin(srcDir, name)
+	if err != nil {
+		return err
+	}
+	if err := umask.MkdirAllIgnoreUmask(filepath.Dir(path), os.FileMode(0o755)); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }

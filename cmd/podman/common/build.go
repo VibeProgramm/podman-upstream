@@ -148,6 +148,10 @@ func ParseBuildOpts(cmd *cobra.Command, args []string, buildOpts *BuildFlagsWrap
 		return nil, errors.New("cannot specify --squash-all with --squash")
 	}
 
+	if cmd.Flags().Changed("manifest") && slices.Contains(buildOpts.Tag, buildOpts.Manifest) {
+		return nil, errors.New("the same name must not be specified for both '--tag' and '--manifest'")
+	}
+
 	if cmd.Flag("metadata-file").Changed && registry.IsRemote() {
 		return nil, errors.New("'--metadata-file' option is not supported in remote mode")
 	}
@@ -172,6 +176,10 @@ func ParseBuildOpts(cmd *cobra.Command, args []string, buildOpts *BuildFlagsWrap
 
 	if buildOpts.StageLabels && !buildOpts.SaveStages {
 		return nil, errors.New(`"--stage-labels" requires "--save-stages"`)
+	}
+
+	if cmd.Flags().Changed("logsplit") && !cmd.Flags().Changed("logfile") {
+		return nil, errors.New("cannot use --logsplit without --logfile")
 	}
 
 	// Extract container files from the CLI (i.e., --file/-f) first.
@@ -352,21 +360,19 @@ func buildFlagsWrapperToOptions(c *cobra.Command, contextDir string, flags *Buil
 	// --pull-always and --pull-never.  The --pull-never and --pull-always options
 	// will not be documented.
 	pullPolicy := buildahDefine.PullIfMissing
-	if c.Flags().Changed("pull") && strings.EqualFold(strings.TrimSpace(flags.Pull), "true") {
+	switch {
+	case c.Flags().Changed("pull"):
+		if val := strings.ToLower(strings.TrimSpace(flags.Pull)); val != "" {
+			var ok bool
+			pullPolicy, ok = buildahDefine.PolicyMap[val]
+			if !ok {
+				return nil, fmt.Errorf("unrecognized pull policy %q", flags.Pull)
+			}
+		}
+	case flags.PullAlways:
 		pullPolicy = buildahDefine.PullAlways
-	}
-	if flags.PullAlways || strings.EqualFold(strings.TrimSpace(flags.Pull), "always") {
-		pullPolicy = buildahDefine.PullAlways
-	}
-
-	if flags.PullNever ||
-		strings.EqualFold(strings.TrimSpace(flags.Pull), "false") ||
-		strings.EqualFold(strings.TrimSpace(flags.Pull), "never") {
+	case flags.PullNever:
 		pullPolicy = buildahDefine.PullNever
-	}
-
-	if strings.EqualFold(strings.TrimSpace(flags.Pull), "newer") {
-		pullPolicy = buildahDefine.PullIfNewer
 	}
 
 	var cleanTmpFile bool
@@ -546,6 +552,18 @@ func buildFlagsWrapperToOptions(c *cobra.Command, contextDir string, flags *Buil
 		cacheTTL, err = time.ParseDuration(flags.CacheTTL)
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse value provided %q as --cache-ttl: %w", flags.CacheTTL, err)
+		}
+		// If user explicitly specified `--cache-ttl=0s`
+		// it would effectively mean that user is asking
+		// to use no cache at all. In such use cases
+		// buildah can skip looking for cache entirely
+		// by setting `--no-cache=true` internally.
+		if int64(cacheTTL) == 0 {
+			logrus.Debug("Setting --no-cache=true since --cache-ttl was set to 0s which effectively means user wants to ignore cache")
+			if c.Flag("no-cache").Changed && !flags.NoCache {
+				return nil, fmt.Errorf("cannot use --cache-ttl with duration as 0 and --no-cache=false")
+			}
+			flags.NoCache = true
 		}
 	}
 

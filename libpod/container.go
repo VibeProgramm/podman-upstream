@@ -21,6 +21,7 @@ import (
 	"go.podman.io/common/pkg/config"
 	"go.podman.io/common/pkg/secrets"
 	"go.podman.io/image/v5/manifest"
+	"go.podman.io/podman/v6/internal/protectedroot"
 	"go.podman.io/podman/v6/libpod/define"
 	"go.podman.io/podman/v6/libpod/lock"
 	"go.podman.io/storage"
@@ -121,6 +122,10 @@ type Container struct {
 	// the settings from the container config should be used.
 	perNetworkOpts []types.NamedPerNetworkOptions
 
+	// namedVolumeCreateOptions are only used while creating named volumes.
+	// They are not persisted in the container config.
+	namedVolumeCreateOptions map[string]NamedVolumeCreateOptions
+
 	// This is true if a container is restored from a checkpoint.
 	restoreFromCheckpoint bool
 
@@ -149,7 +154,7 @@ type ContainerState struct {
 	Mounted bool `json:"mounted,omitempty"`
 	// Mountpoint contains the path to the container's mounted storage as given
 	// by containers/storage.
-	Mountpoint string `json:"mountPoint,omitempty"`
+	Mountpoint *protectedroot.PathRoot `json:"mountPoint,omitempty"`
 	// StartedTime is the time the container was started
 	StartedTime time.Time `json:"startedTime"`
 	// FinishedTime is the time the container finished executing
@@ -258,6 +263,13 @@ type ContainerNamedVolume struct {
 	// NoCreate indicates that the volume must already exist and should not
 	// be created automatically if it doesn't exist.
 	NoCreate bool `json:"noCreate,omitempty"`
+}
+
+// NamedVolumeCreateOptions contains volume driver settings used only while
+// creating a named volume.
+type NamedVolumeCreateOptions struct {
+	// Driver is the driver to use when creating the named volume.
+	Driver string
 }
 
 // ContainerOverlayVolume is an overlay volume that will be mounted into the

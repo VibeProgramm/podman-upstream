@@ -216,6 +216,70 @@ RELABEL="system_u:object_r:container_file_t:s0"
 }
 
 # bats test_tags=ci:parallel
+@test "podman kube play --service-container with Job and DaemonSet" {
+    skip_if_remote "service containers only work locally"
+
+    for kind in Job DaemonSet; do
+        local name="$(echo "$kind" | tr '[:upper:]' '[:lower:]')-service-$(safename)"
+        TESTYAML=$PODMAN_TMPDIR/$name.yaml
+
+        if [[ $kind == "Job" ]]; then
+            cat > $TESTYAML << EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: $name
+spec:
+  template:
+    metadata:
+      labels:
+        app: $name
+    spec:
+      restartPolicy: Never
+      containers:
+      - command:
+        - top
+        image: $IMAGE
+        name: worker
+        resources: {}
+EOF
+        else
+            cat > $TESTYAML << EOF
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: $name
+spec:
+  selector:
+    matchLabels:
+      app: $name
+  template:
+    metadata:
+      labels:
+        app: $name
+    spec:
+      containers:
+      - command:
+        - top
+        image: $IMAGE
+        name: worker
+        resources: {}
+EOF
+        fi
+
+        run_podman kube play --network host --service-container=true $TESTYAML
+
+        yaml_sha=$(sha256sum $TESTYAML)
+        service_container="${yaml_sha:0:12}-service"
+        run_podman container inspect --format '{{.IsService}}' $service_container
+        is "$output" "true"
+
+        run_podman pod rm -t 0 -f "$name-pod"
+        run_podman 1 container exists $service_container
+    done
+}
+
+# bats test_tags=ci:parallel
 @test "podman kube --network" {
     _write_test_yaml command=top
 
@@ -1402,4 +1466,69 @@ EOF
     CONTAINERS_CONF_OVERRIDE=$containersconf run_podman pod inspect $PODNAME --format "{{.InfraConfig.PortBindings}}"
     assert "$output" =~ "127.0.0.1 $HOST_PORT" "HostIP should be 127.0.0.1 from config"
     CONTAINERS_CONF_OVERRIDE=$containersconf run_podman kube down $TESTYAML
+}
+
+# bats test_tags=ci:parallel
+@test "podman kube play - Job backoffLimit" {
+    local jobname=job$(safename)
+    local yaml=$PODMAN_TMPDIR/job.yaml
+
+    for limit in 0 2; do
+        cat >$yaml <<JOBEOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: $jobname$limit
+spec:
+  backoffLimit: $limit
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: main
+        image: $IMAGE
+        command: ["false"]
+JOBEOF
+        run_podman kube play $yaml
+        wait_for_restart_count $jobname$limit-pod-main $limit "backoffLimit $limit"
+        run_podman wait $jobname$limit-pod-main
+        assert "$output" == "1" "exit code of the failing container"
+        run_podman inspect --format '{{.State.Status}} {{.RestartCount}}' $jobname$limit-pod-main
+        assert "$output" == "exited $limit" "backoffLimit $limit: state and restart count"
+        run_podman kube down $yaml
+    done
+}
+
+# bats test_tags=ci:parallel
+@test "podman kube play - Job backoffLimit with two containers" {
+    local jobname=job$(safename)
+    local yaml=$PODMAN_TMPDIR/job.yaml
+
+    cat >$yaml <<JOBEOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: $jobname
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: first
+        image: $IMAGE
+        command: ["false"]
+      - name: second
+        image: $IMAGE
+        command: ["false"]
+JOBEOF
+    run_podman kube play $yaml
+    for c in first second; do
+        wait_for_restart_count $jobname-pod-$c 2 "backoffLimit 2, container $c"
+        run_podman wait $jobname-pod-$c
+        assert "$output" == "1" "exit code of container $c"
+        run_podman inspect --format '{{.State.Status}} {{.RestartCount}}' $jobname-pod-$c
+        assert "$output" == "exited 2" "container $c: state and restart count"
+    done
+    run_podman kube down $yaml
 }
